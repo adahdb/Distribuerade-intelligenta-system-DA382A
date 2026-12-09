@@ -1,0 +1,667 @@
+; ----- SETUP -----
+to setup-bots
+  create-bots Number_Bots [
+    ; --- Appearance ---
+    set shape "wolf"
+    set size 2
+    set color one-of [red blue]
+
+    ; --- Position based on ideology ---
+    let worldCenterX (max-pxcor + min-pxcor) / 2.0
+    let influenceStrength (0.2 + random-float 0.8)
+    let botIdeology "neutral"
+
+    if (color = red) [
+      set botIdeology "Right"
+      setxy (worldCenterX + influenceStrength * (max-pxcor - worldCenterX)) max-pycor
+    ]
+    if (color = blue) [
+      set botIdeology "Left"
+      setxy (worldCenterX - influenceStrength * (worldCenterX - min-pxcor)) max-pycor
+    ]
+
+    ; --- Communication ---
+    set incoming-queue []
+
+    ; --- Beliefs (BDI) ---
+    set beliefs []
+    add-belief create-belief "ideology" botIdeology
+    add-belief create-belief "postFlag" false
+
+    ; Scandal-related beliefs
+    add-belief create-belief "scandalFlag"          false
+    add-belief create-belief "scandalData"          []
+    add-belief create-belief "scandalPost"          false
+    add-belief create-belief "scandalTargetCount"   0
+    add-belief create-belief "scandalResponseCount" 0
+    add-belief create-belief "scandalAffectedCount" 0
+    add-belief create-belief "scandalResultReady"   false
+    add-belief create-belief "scandalSender"        nobody
+
+    ; Campaign / general-post beliefs
+    add-belief create-belief "campaignFlag"    false
+    add-belief create-belief "campaignData"    []
+    add-belief create-belief "campaignTicks"  []
+    add-belief create-belief "campaignSender" nobody
+    add-belief create-belief "campaignResultReady" false
+    add-belief create-belief "campaignReachCount" 0
+    
+    ; General Mode
+    add-belief create-belief "generalFlag"     false
+    add-belief create-belief "generalPriority" one-of [true false]
+
+    ; Targeting state
+    add-belief create-belief "lastCentristScan" no-turtles
+    add-belief create-belief "selectedTarget"   nobody
+    add-belief create-belief "currentMsg"       0
+    add-belief create-belief "currentTick"      0
+    ;add-belief create-belief "incoming-queue"   []
+    
+    ; ThrowDirt
+    add-belief create-belief "dirtFlag"   false
+    add-belief create-belief "dirtData"   0
+    add-belief create-belief "waitingDirtResult" false
+    add-belief create-belief "dirtResultReady" false
+    add-belief create-belief "dirtResultData" []
+    add-belief create-belief "targetQuota" 0
+    add-belief create-belief "dirtSender" nobody
+    
+    
+    
+
+    ; --- Intentions (BDI) ---
+    set intentions []
+    add-intention "proactive-bots" "false"
+  ]
+end
+
+
+; ----- PERCEPTION: update beliefs from environment + inbox -----
+to update-beliefs
+  let botIdeology belief-content read-first-belief-of-type "ideology"
+
+  ; Scan for online same-ideology citizens near the center
+  let scanResult citizens with [
+    abs xcor <= center-width / 2 and
+    citizenIdeology = botIdeology and
+    citizen-state = "ONLINE"
+  ]
+  update-belief create-belief "lastCentristScan" scanResult
+
+  ; Drop stale target if scan is empty and no message is in flight
+  if not any? scanResult [
+    if belief-content read-first-belief-of-type "currentMsg" = 0 [
+      update-belief create-belief "selectedTarget" nobody
+    ]
+  ]
+
+  ; Raise generalFlag if no target available, or by priority
+  if ((belief-content read-first-belief-of-type "currentMsg" = 0) and
+      not any? (belief-content read-first-belief-of-type "lastCentristScan")) or
+     (belief-content read-first-belief-of-type "generalPriority")
+  [
+    update-belief create-belief "generalFlag" true
+  ]
+
+  ; --- Process inbox (FIPA-style messages) ---
+  while [not empty? incoming-queue] [
+    let msg          get-message
+    let performative get-performative msg
+    let content      get-content msg
+
+    (ifelse
+      performative = "ScandalManagement" [
+        ; Politician asked us to amplify a scandal
+        update-belief create-belief "scandalData"   content
+        update-belief create-belief "scandalSender" (get-sender msg)
+        update-belief create-belief "scandalFlag"   true
+      ]
+      
+      performative = "Campaign" [
+        ; Politician sent campaign directives
+        if belief-content read-first-belief-of-type "campaignFlag" = false [
+          print (word "Bot " who " captured sender: " (get-sender msg) " of type " (is-string? (get-sender msg)) "++++++++++++++++++++++++++++++++++++++++++")
+          print (word "Campaign Data:" content "------------------")
+          update-belief create-belief "campaignData" content
+          update-belief create-belief "campaignFlag" true
+          update-belief create-belief "campaignTicks" item 3 content
+          update-belief create-belief "campaignSender" (get-sender msg)
+          update-belief create-belief "campaignReachCount" 0
+        ]
+        
+      ]
+      
+      performative = "Targeted Content Result" [
+        ; Feedback on a targeted post — remember the best-rated content so far
+        ifelse botIdeology = "Right" [
+          if item 0 content >= bestTargetedPostRatingRight [
+            set bestTargetedPostRatingRight item 0 content
+            set bestTargetedPostContentRight item 1 content
+          ]
+        ] [
+          if item 0 content >= bestTargetedPostRatingLeft [
+            set bestTargetedPostRatingLeft item 0 content
+            set bestTargetedPostContentLeft item 1 content
+          ]
+        ]
+      ]
+      
+      performative = "ThrowDirt" [
+        update-belief create-belief "dirtFlag" true
+        update-belief create-belief "dirtData" content
+        update-belief create-belief "dirtSender" (get-sender msg)
+        update-belief create-belief "waitingDirtResult" true
+      ]
+      
+      performative = "ScandalResult" [
+        ; A citizen replied whether they were affected by our scandal post
+        let wasAffected item 0 content
+        let responses (belief-content read-first-belief-of-type "scandalResponseCount") + 1
+        update-belief create-belief "scandalResponseCount" responses
+
+        if wasAffected [
+          let affected (belief-content read-first-belief-of-type "scandalAffectedCount") + 1
+          update-belief create-belief "scandalAffectedCount" affected
+        ]
+
+        ; All recipients have replied — flag aggregated result as ready
+        if responses >= (belief-content read-first-belief-of-type "scandalTargetCount") [
+          update-belief create-belief "scandalResultReady" true
+        ]
+      ]
+      
+      performative = "content-result" [
+        if belief-content read-first-belief-of-type "waitingDirtResult" [
+          let dirtResultData belief-content read-first-belief-of-type "dirtResultData"
+          
+          set dirtResultData lput content dirtResultData
+          update-belief create-belief "dirtResultData" dirtResultData
+          
+          if length dirtResultData >= belief-content read-first-belief-of-type "targetQuota" [
+            update-belief create-belief "dirtResultReady" true
+          ]
+        ]
+      ]
+      
+      [ ]  ; unknown performative — ignore
+    )
+
+    print content  ; debug
+  ]
+end
+
+
+; ----- DELIBERATION: choose intention from current beliefs -----
+to pick-desire
+  ; Reactive intentions take precedence whenever any reactive flag is set
+  ifelse (belief-content read-first-belief-of-type "postFlag"            != false) or
+         (belief-content read-first-belief-of-type "scandalFlag"         != false) or
+         (belief-content read-first-belief-of-type "dirtFlag"            != false) or
+         (belief-content read-first-belief-of-type "generalFlag"         != false) or
+         (belief-content read-first-belief-of-type "scandalResultReady"  != false) or
+         (belief-content read-first-belief-of-type "dirtResultReady"     != false) or
+         (belief-content read-first-belief-of-type "campaignResultReady" != false)
+  [
+    if (current-intention != "reactive-bots") [
+      add-intention "reactive-bots" "reactive-finished?"
+    ]
+  ] [
+    
+    ; PROACTIVE BEHAVIORS
+    ; Campaign
+    ifelse (belief-content read-first-belief-of-type "campaignFlag" != false) [
+      if (current-intention != "execute-campaign") [
+        add-intention "execute-campaign" "true"
+      ]
+    ] [
+      ; Targeting Mode
+      let botIdeology belief-content read-first-belief-of-type "ideology"
+      let lastCentristScan belief-content read-first-belief-of-type "lastCentristScan"
+      
+      ; Determine which global target this bot cares about
+      let myVotedTarget ifelse-value (botIdeology = "Right") [votedTargetRight] [votedTargetLeft]
+      
+      ; Is the collective target still in our valid scan pool?
+      if (myVotedTarget != nobody) and not (member? myVotedTarget lastCentristScan) [
+        ; Target is lost (went offline, changed ideology, or left the center).
+        ; Clear the global swarm state to trigger a new election and reset hill-climbing.
+        ifelse botIdeology = "Right" [
+          set votedTargetRight nobody
+          set bestTargetedPostRatingRight 0
+          set bestTargetedPostContentRight []
+        ] [
+          set votedTargetLeft nobody
+          set bestTargetedPostRatingLeft 0
+          set bestTargetedPostContentLeft []
+        ]
+        
+        ; Update local variable to reflect that we have no target
+        set myVotedTarget nobody
+        update-belief create-belief "selectedTarget" nobody
+      ]
+      
+      ; If a valid collective target exists, adopt it into beliefs
+      if myVotedTarget != nobody [
+        update-belief create-belief "selectedTarget" myVotedTarget
+      ]
+      
+      let selectedTarget belief-content read-first-belief-of-type "selectedTarget"
+      
+      ; Attack or Vote
+      ifelse (selectedTarget != nobody) [
+        ; We have a valid target — proceed to attack
+        if (current-intention != "generate-targeted-post") [
+          add-intention "generate-targeted-post" "true"
+        ]
+      ]
+      [
+        ; No valid target exists — go cast a vote for a new one
+        if (current-intention != "vote-suitable-target") [
+          add-intention "vote-suitable-target" "true"
+        ]
+      ]
+    ]
+  ]
+end
+
+
+; ----- TOP-LEVEL: proactive FSM/BDI cycle -----
+to proactive-bots
+  update-beliefs
+  pick-desire
+  print current-intention
+  execute-intentions
+end
+
+
+; ----- TOP-LEVEL: reactive subsumption hierarchy -----
+; Priority order: post > scandal-exploitation > report-scandal-result > campaign-result-ready > general-post 
+to reactive-bots
+  (ifelse
+    belief-content read-first-belief-of-type "postFlag"            != false [ post ]
+    belief-content read-first-belief-of-type "scandalFlag"         != false [ scandal-exploitation ]
+    belief-content read-first-belief-of-type "dirtFlag"            != false [ throw-dirt ]
+    belief-content read-first-belief-of-type "scandalResultReady"  != false [ report-scandal-result ]
+    belief-content read-first-belief-of-type "campaignResultReady" != false [ report-campaign-result ]
+    belief-content read-first-belief-of-type "dirtResultReady"     != false [ report-dirt-result ]
+    belief-content read-first-belief-of-type "generalFlag"         != false [ generate-general-post-content ]
+    [ ]  ; idle
+  )
+end
+
+
+; ===========================================================
+; INTENTIONS
+; ===========================================================
+
+; Build a generic post with random emotion / accuracy scores
+to generate-general-post-content
+  let emotion  precision (random-float 5.0) 1
+  let accuracy precision (random-float 5.0) 1
+
+  let msg create-message "Content"
+  set msg add-content (list emotion accuracy xcor) msg
+
+  update-belief create-belief "currentMsg"  msg
+  update-belief create-belief "generalFlag" false
+  update-belief create-belief "postFlag"    true
+end
+
+
+; Send the currently prepared message to the right audience
+to post
+  let selectedTarget belief-content read-first-belief-of-type "selectedTarget"
+  let botIdeology    belief-content read-first-belief-of-type "ideology"
+  let msg            belief-content read-first-belief-of-type "currentMsg"
+
+  (ifelse
+    belief-content read-first-belief-of-type "scandalPost" [
+      ; Scandal post — broadcast to opposing-ideology online citizens
+      let scandalData belief-content read-first-belief-of-type "scandalData"
+      let pool citizens with [
+        citizenIdeology != item 3 scandalData and citizen-state = "ONLINE"
+      ]
+      let recipients n-of (min list number-of-general-targets count pool) pool
+
+      ; Reset scandal-result tracking before sending
+      update-belief create-belief "scandalTargetCount"   (count recipients)
+      update-belief create-belief "scandalResponseCount" 0
+      update-belief create-belief "scandalAffectedCount" 0
+      update-belief create-belief "scandalResultReady"   false
+
+      set msg add-multiple-receivers ([who] of recipients) msg
+      send msg
+
+      update-belief create-belief "scandalPost" false
+      print "======= Scandal Post Sent ======="
+    ]
+    selectedTarget = nobody [
+      ; General post — same-ideology online citizens
+      let pool citizens with [citizenIdeology = botIdeology and citizen-state = "ONLINE"]
+      let recipients n-of (min list number-of-general-targets count pool) pool
+
+      set msg add-multiple-receivers ([who] of recipients) msg
+      send msg
+      print "General Post"
+    ]
+    [
+      ; Targeted post — single recipient
+      set msg add-receiver [who] of selectedTarget msg
+      send msg
+      print "Targeted Post"
+    ]
+  )
+
+  ; Reset post state
+  update-belief create-belief "currentMsg"     0
+  update-belief create-belief "postFlag"       false
+  update-belief create-belief "selectedTarget" nobody
+end
+
+to vote-suitable-target
+  let lastCentristScan belief-content read-first-belief-of-type "lastCentristScan"
+  let botIdeology belief-content read-first-belief-of-type "ideology"
+  
+  if any? lastCentristScan [
+    ; Pick the most vulnerable citizen
+    let target min-one-of lastCentristScan [
+      [conviction] of self + (abs ([xcor] of self - center-width / 2) / center-width)
+    ]
+    
+    ; Cast the vote into the correct pool
+    ifelse botIdeology = "Right" [
+      set targetListRight lput target targetListRight
+    ] [
+      set targetListLeft lput target targetListLeft
+    ]
+  ]
+end
+
+
+; Build a targeted post — seed from target traits, then hill-climb on past ratings
+to generate-targeted-post
+  let botIdeology belief-content read-first-belief-of-type "ideology"
+  let selectedTarget belief-content read-first-belief-of-type "selectedTarget"
+  let targetEmotion  0
+  let targetAccuracy 0
+
+  ifelse botIdeology = "Right" [
+    (ifelse
+      bestTargetedPostRatingRight = 0 [
+        ; No feedback yet — seed from target's own traits
+        set targetEmotion  precision ([emotional-susceptibility] of selectedTarget) 2
+        set targetAccuracy precision ([critical-thinking]         of selectedTarget) 2
+      ]
+      bestTargetedPostRatingRight = 10 [
+        ; Perfect rating — reuse last winning content
+        set targetEmotion  item 0 bestTargetedPostContentRight
+        set targetAccuracy item 1 bestTargetedPostContentRight
+      ]
+      [
+        ; Otherwise jitter ±0.5 around last best content
+        let lastEmotion  item 0 bestTargetedPostContentRight
+        let lastAccuracy item 1 bestTargetedPostContentRight
+        set targetEmotion  precision ((lastEmotion  - 0.5) + random-float 1.0) 2
+        set targetAccuracy precision ((lastAccuracy - 0.5) + random-float 1.0) 2
+      ]
+    )
+  ] [
+    (ifelse
+      bestTargetedPostRatingLeft = 0 [
+        ; No feedback yet — seed from target's own traits
+        set targetEmotion  precision ([emotional-susceptibility] of selectedTarget) 2
+        set targetAccuracy precision ([critical-thinking]         of selectedTarget) 2
+      ]
+      bestTargetedPostRatingLeft = 10 [
+        ; Perfect rating — reuse last winning content
+        set targetEmotion  item 0 bestTargetedPostContentLeft
+        set targetAccuracy item 1 bestTargetedPostContentLeft
+      ]
+      [
+        ; Otherwise jitter ±0.5 around last best content
+        let lastEmotion  item 0 bestTargetedPostContentLeft
+        let lastAccuracy item 1 bestTargetedPostContentLeft
+        set targetEmotion  precision ((lastEmotion  - 0.5) + random-float 1.0) 2
+        set targetAccuracy precision ((lastAccuracy - 0.5) + random-float 1.0) 2
+      ]
+    )
+  ]
+
+  let msg create-message "Content"
+  set msg add-content (list targetEmotion targetAccuracy xcor) msg
+
+  update-belief create-belief "currentMsg" msg
+  update-belief create-belief "postFlag"   true
+end
+
+
+; Build a scandal-exploitation post: max accuracy + scandal's emotion value
+to scandal-exploitation
+  let scandalContent belief-content read-first-belief-of-type "scandalData"
+  let emotion  item 2 scandalContent
+  let accuracy 1
+
+  let msg create-message "scandalPost"
+  set msg add-content (list emotion accuracy xcor) msg
+
+  update-belief create-belief "currentMsg"  msg
+  update-belief create-belief "scandalPost" true
+  update-belief create-belief "scandalFlag" false
+  update-belief create-belief "postFlag"   true
+end
+
+to throw-dirt
+  let content belief-content read-first-belief-of-type "dirtData" 
+  
+  ; Extract the data from the content  
+  let methodIndex  item 0 content
+  let senderLabel  item 1 content 
+  let intensity    item 2 content
+  let targetQuota  item 3 content
+  
+  update-belief create-belief "targetQuota" targetQuota
+  
+  let targetEmotion 0
+  let targetAccuracy 0
+
+  (ifelse
+    methodIndex = 0 [ ; Highly Emotional
+      set targetEmotion precision ((5.0 - intensity) / 2) 2
+      set targetAccuracy precision (intensity / 2) 2
+    ]
+    
+    methodIndex = 1 [ ; Balanced Shade
+      let base ((5.0 - intensity) / 2)
+      
+      set targetEmotion precision (base + random-float 0.5) 2
+      set targetAccuracy precision (base + random-float 0.5) 2
+    ]
+    
+    methodIndex = 2 [ ; Sharp & Precise
+      set targetEmotion 1.0
+      set targetAccuracy 2.5
+    ]
+    
+    [ ; Default
+      set targetEmotion precision (2.0 + random-float 0.5) 2
+      set targetAccuracy precision (2.0 + random-float 0.5) 2
+    ]
+  )
+  
+  let msg create-message "Content"
+  set msg add-content (list targetEmotion targetAccuracy xcor) msg
+  
+  let targetPool nobody
+  ifelse senderLabel = "Right" 
+    [ set targetPool citizens with [citizenIdeology = "Left" and citizen-state = "ONLINE"] ]
+    [ set targetPool citizens with [citizenIdeology = "Right" and citizen-state = "ONLINE"] ]
+
+  let recipients n-of (min list targetQuota count targetPool) targetPool
+  
+  if any? recipients [
+    set msg add-multiple-receivers ([who] of recipients) msg
+    send msg
+  ]
+  update-belief create-belief "dirtFlag" false 
+end
+
+
+
+; Reactive intention finished when all reactive flags are clear
+to-report reactive-finished?
+  report
+    (belief-content read-first-belief-of-type "postFlag"            = false) and
+    (belief-content read-first-belief-of-type "scandalFlag"         = false) and
+    (belief-content read-first-belief-of-type "dirtFlag"            = false) and
+    (belief-content read-first-belief-of-type "generalFlag"         = false) and
+    (belief-content read-first-belief-of-type "scandalResultReady"  = false) and
+    (belief-content read-first-belief-of-type "dirtResultReady"     = false) and
+    (belief-content read-first-belief-of-type "campaignResultReady" = false)
+end
+
+
+; Send aggregated scandal-effect percentage back to the requesting politician
+to report-scandal-result
+  let total    belief-content read-first-belief-of-type "scandalTargetCount"
+  let affected belief-content read-first-belief-of-type "scandalAffectedCount"
+  let sender   belief-content read-first-belief-of-type "scandalSender"
+
+  let percentage ifelse-value (total > 0)
+    [ (precision ((affected / total) * 100) 2) / 100 ]
+    [ 0 ]
+
+  let msg create-message "ScandalResult"
+  set msg add-content (list percentage affected total) msg
+  set msg add-receiver (read-from-string sender) msg
+  send msg
+
+  ; Reset scandal tracking
+  update-belief create-belief "scandalResultReady"   false
+  update-belief create-belief "scandalTargetCount"   0
+  update-belief create-belief "scandalResponseCount" 0
+  update-belief create-belief "scandalAffectedCount" 0
+  update-belief create-belief "scandalSender"        nobody
+
+  print (word "======= Scandal Result Sent: " (percentage * 100) "% affected =======")
+end
+
+to execute-campaign
+  let campaignData belief-content read-first-belief-of-type "campaignData"
+  let emo item 0 campaignData
+  let acc item 1 campaignData
+  let pos item 2 campaignData
+  
+  let msgEmo  precision ((emo  - 0.5) + random-float 1.0) 2
+  let msgAcc precision ((acc - 0.5) + random-float 1.0) 2
+  
+  let pool citizens with [citizenIdeology = pos and citizen-state = "ONLINE"]
+  
+  let recipients n-of (min list number-of-general-targets count pool) pool
+  
+  if any? recipients [
+    let msg create-message "CampaignContent"
+    set msg add-content (list msgEmo msgAcc xcor) msg
+    set msg add-multiple-receivers ([who] of recipients) msg
+    send msg
+    
+    ; Track how many citizens we reached
+    let currentReach belief-content read-first-belief-of-type "campaignReachCount"
+    update-belief create-belief "campaignReachCount" (currentReach + count recipients)
+  ]
+  
+  ; Tick down the campaign timer
+  let newticks (belief-content read-first-belief-of-type "campaignTicks" - 1)
+  update-belief create-belief "campaignTicks" newticks
+  
+  if newticks <= 0 [
+    ; Campaign over! Clear the flag and trigger the reactive report
+    update-belief create-belief "campaignFlag" false
+    update-belief create-belief "campaignResultReady" true
+  ]
+end
+
+to report-campaign-result
+  let reach  belief-content read-first-belief-of-type "campaignReachCount"
+  let sender belief-content read-first-belief-of-type "campaignSender"
+  
+  if sender = nobody or not is-string? sender [
+    print (word "WARNING: bot " who " has no valid campaignSender, clearing state")
+    update-belief create-belief "campaignResultReady" false
+    update-belief create-belief "campaignReachCount" 0
+    update-belief create-belief "campaignSender" nobody
+    stop
+  ]
+  
+  let botIdeology    belief-content read-first-belief-of-type "ideology"
+  
+  let reachPrecentage (reach / count citizens)
+
+  let msg create-message "CampaignResult"
+  set msg add-content (list reachPrecentage botIdeology) msg
+  set msg add-receiver (read-from-string sender) msg
+  send msg
+
+  ; Reset campaign tracking
+  update-belief create-belief "campaignResultReady" false
+  update-belief create-belief "campaignReachCount"  0
+  update-belief create-belief "campaignSender"      nobody
+
+  print (word "======= Campaign Finished. Reached: " reach " citizens =======")
+end
+
+to tally-votes
+  if not empty? targetListRight [
+    set votedTargetRight get-most-frequent targetListRight
+    set targetListRight [] ; Clear the ballot box for the next round
+  ]
+  
+  if not empty? targetListLeft [
+    set votedTargetLeft get-most-frequent targetListLeft
+    set targetListLeft [] ; Clear the ballot box for the next round
+  ]
+end
+
+to report-dirt-result
+  let dirtResultData belief-content read-first-belief-of-type "dirtResultData"
+  let sender         belief-content read-first-belief-of-type "dirtSender"
+  let botIdeology    belief-content read-first-belief-of-type "ideology"
+
+  ; Count successes: influence-score (item 0) of 5 or above
+  let successCount length filter [ result -> item 0 result >= 5 ] dirtResultData
+  let total        length dirtResultData
+
+  let successPercentage ifelse-value (total > 0)
+    [ (precision ((successCount / total) * 100) 2) / 100 ]
+    [ 0 ]
+
+  ; Send result back to the requesting politician
+  let msg create-message "DirtResult"
+  set msg add-content (list successPercentage botIdeology) msg
+  set msg add-receiver (read-from-string sender) msg
+  send msg
+
+  ; Reset dirt tracking
+  update-belief create-belief "dirtResultReady"   false
+  update-belief create-belief "dirtResultData"    []
+  update-belief create-belief "waitingDirtResult" false
+  update-belief create-belief "targetQuota"       0
+  update-belief create-belief "dirtSender"        nobody
+
+  print (word "======= Dirt Result Sent: " (successPercentage * 100) "% successful =======")
+end
+
+; Helper to find the mode (most frequent item) in a list of agents
+to-report get-most-frequent [ lst ]
+  let unique-items remove-duplicates lst
+  let best-item nobody
+  let max-count 0
+  
+  foreach unique-items [ x ->
+    let c length filter [ y -> y = x ] lst
+    if c > max-count [
+      set max-count c
+      set best-item x
+    ]
+  ]
+  report best-item
+end

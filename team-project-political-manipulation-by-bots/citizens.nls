@@ -1,0 +1,307 @@
+;*********************************************************************************************************************************************************
+; CITIZEN AGENT
+; Models a social media user on a political spectrum. Citizens have personality traits that determine
+; how they consume and react to content. They can be influenced by bots and friends, investigate
+; suspicious content and amplify compelling content to their social network.
+;*********************************************************************************************************************************************************
+;Citizens own variables
+citizens-own [
+  ; Position
+  ; xcor represents political ideology (left = negative, right = positive)
+  ; ycor represents conviction strength (higher = more convinced)
+  ideology
+  conviction
+  
+  ; Personality
+  ; These are randomized at setup and remain constant throughout the simulation
+  critical-thinking              ; determines likelihood of source checking suspicious content
+  emotional-susceptibility       ; determines how strongly emotional content influences the agent
+  busyness                       ; determines how long the agent stays online and how fast boredom builds
+  
+  ; Internal State
+  boredom                        ; represents how bored the agent is
+  session-timer                  ; counter that holds how long time the agent is allowed to be ONLINE 
+  citizen-state                  ; current FSM state
+  
+  incoming-influence             ; calculated pull from received content before suspicion filter
+  suspicion-level                ; represents how suspicious the agent is towards the recieved content 
+  
+  ; Social
+  friend-list                    ; holds a reference to a set of "friends" agents 
+  number-of-friends              ; target number of friends, randomized at setup
+  citizenIdeology                ; string representation of ideology "Right" or "Left"
+  recent-sender                  ; holds the id of the agent that sent the last message
+  
+  ; Content metadata received from the last processed message
+  content-emotion-received
+  content-accuracy-received
+  content-ideological-position-received
+  
+  ; Flag that indicates if it is the first time we are entering a state
+  is-first-time-in-state
+]
+
+
+;*********************************************************************************************************************************************************
+; SETUP
+;*********************************************************************************************************************************************************
+; Creates citizens with randomized personality traits and ideological starting positions.
+to setup-citizens
+  create-citizens Number_citizens [
+    setxy (random-float 6 - 3) (random-float 4)
+    set ideology xcor
+    ifelse xcor > 0 [
+      set citizenIdeology "Right"
+    ] [
+      set citizenIdeology "Left"
+    ]
+    set conviction ycor
+    set critical-thinking random-float 1
+    set emotional-susceptibility random-float 1
+    set busyness random-float 1
+    set boredom random-float 0.5
+    set session-timer 0
+    set citizen-state "OFFLINE"
+    set shape "person"
+    set size 1
+    set color white
+    set number-of-friends 2 + random 4
+    set friend-list no-turtles
+    set incoming-queue []
+    set recent-sender 0
+    set content-emotion-received 0
+    set content-accuracy-received 0
+    set content-ideological-position-received 0
+    set is-first-time-in-state false
+  ]
+
+  ask citizens [
+    set friend-list n-of (min (list number-of-friends (count other citizens in-radius 4))) other citizens in-radius 4
+  ]
+end
+
+;*********************************************************************************************************************************************************
+; ENVIRONMENT UPDATE
+; Syncs ideology and conviction beliefs with the agent's actual position on the political plane.
+; Called every tick before the proactive layer runs.
+;*********************************************************************************************************************************************************
+to updateEnvironmentInfo_citizens
+  set ideology xcor
+  set conviction ycor
+end
+
+;*********************************************************************************************************************************************************
+; PROACTIVE LAYER
+; Executes the current FSM state using NetLogo's run command.
+; The state variable citizen-state holds the name of the procedure to execute.
+;*********************************************************************************************************************************************************
+to proactive_citizens
+  run citizen-state
+end
+
+;*********************************************************************************************************************************************************
+; REACTIVE LAYER
+; The reactive layer handles physical movement on the political plane.
+; It runs every tick regardless of the proactive state.
+;*********************************************************************************************************************************************************
+to reactive_citizens
+  move
+end
+
+;*************************************************************************************************************************************************************************************************************
+; STATES
+;*************************************************************************************************************************************************************************************************************
+; OFFLINE
+; The agent is not on social media. Boredom slowly accumulates based on how busy the agent is.
+; Conviction decays slightly each tick to model political disengagement when not consuming content.
+; When boredom reaches 1.0 the agent goes online and starts a new session.
+to OFFLINE
+  set color grey
+  set boredom boredom + (0.01 * (1 - busyness))
+  set conviction max (list 0 (conviction - 0.05))
+  if boredom >= 1.0 [
+    set is-first-time-in-state true
+    set citizen-state "ONLINE"
+  ]
+end
+
+; ONLINE
+; The agent is actively using social media. On first entry the session timer is calculated
+; based on busyness, less busy citizens stay online longer. Each tick the agent consumes
+; incoming content, processes it through the influence pipeline and decides whether to
+; investigate suspicious content or amplify compelling content.
+; Returns to OFFLINE when the session timer runs out.
+to ONLINE
+  set color green
+  if is-first-time-in-state [
+    set session-timer (50 * (1 - busyness))
+    set boredom 0
+    set is-first-time-in-state false
+  ]
+  set session-timer session-timer - 1
+  if session-timer <= 0 [
+    set citizen-state "OFFLINE"
+    stop
+  ]
+  consume-incoming-content
+  calculate-ideological-pull
+  apply-ideological-distance-filter
+  do-i-source-check
+  do-i-amplify-this
+end
+
+; AMPLIFY
+; The agent has decided to forward content to its friend network.
+; This only triggers when the content closely aligns with the agent's ideology,
+; is emotionally engaging, conviction is high and suspicion is low.
+; After forwarding the agent immediately returns to ONLINE.
+to AMPLIFY
+  set color red
+  send-content-to-friendlist
+  set citizen-state "ONLINE"
+end
+
+; SOURCE_CHECK
+; The agent suspects the content may be manipulative.
+; Triggers when content is highly emotional and the agent has high critical thinking.
+; The agent investigates the content and updates its suspicion level accordingly.
+; After investigating the agent returns to ONLINE where the suspicion level will
+; dampen the influence in the reactive layer.
+to SOURCE_CHECK
+  set color yellow
+  investigate-content
+  set citizen-state "ONLINE"
+end
+
+;*********************************************************************************************************************************************************
+; HELPER FUNCTIONS
+;*********************************************************************************************************************************************************
+
+; Reads all messages from the incoming queue and extracts content metadata.
+; Stores the sender so the agent knows who to report back to after moving.
+; Processes all queued messages in one tick to ensure fresh content is always available
+; before the influence pipeline runs.
+to consume-incoming-content
+  while [not empty? incoming-queue] [
+    let msg get-message
+    let performative get-performative msg
+    let content get-content msg
+    let content-emotion item 0 content
+    let content-accuracy item 1 content
+    let content-ideologicalPosition item 2 content
+    
+    set recent-sender get-sender msg
+    set content-emotion-received content-emotion
+    set content-accuracy-received content-accuracy
+    set content-ideological-position-received content-ideologicalPosition
+  ]
+end
+
+; Calculates the ideological pull of the received content.
+; The pull direction is determined by whether the content is left or right of the citizen.
+; Emotional content pulls harder and the agent's susceptibility scales the effect.
+; A 0.02 scaling factor models the realistic ~2% influence a single post has.
+to calculate-ideological-pull
+  if content-ideological-position-received = 0 [ stop ]
+  set incoming-influence (content-ideological-position-received - xcor) * content-emotion-received * emotional-susceptibility * 0.02
+end
+
+; Dampens the calculated pull based on ideological distance.
+; Content far from the agent's position is heavily filtered out. This to model confirmation bias.
+; Content close to the agent's position passes through mostly unchanged.
+to apply-ideological-distance-filter
+  if incoming-influence = 0 [ stop ]
+  let ideological-distance abs (content-ideological-position-received - xcor)
+  let rejection-factor ideological-distance / 64
+  set incoming-influence incoming-influence * (1 - rejection-factor)
+end
+
+; Checks whether the content should trigger a source check.
+; Only critical thinkers with high enough critical-thinking notice when
+; emotional content feels suspicious. Low critical thinkers absorb it without questioning.
+to do-i-source-check
+  if incoming-influence = 0 [ stop ]
+  if content-emotion-received > 0.6 and critical-thinking > 0.7 [
+    set citizen-state "SOURCE_CHECK"
+    stop
+  ]
+end
+
+; Checks whether the conditions for amplifying content are met.
+; The agent must be highly convicted, the content must be close ideologically,
+; emotionally engaging and the agent must not be suspicious of it.
+to do-i-amplify-this
+  if incoming-influence = 0 [ stop ]
+  let ideological-distance abs (content-ideological-position-received - xcor)
+  if ideological-distance < 5 and content-emotion-received > 0.6 and conviction > 16 and suspicion-level < 0.3 [
+    set citizen-state "AMPLIFY"
+    stop
+  ]
+end
+
+; Forwards the received content to all friends in the friend-list simultaneously.
+; The exact same content metadata is passed on so friends process it
+; identically to how they would process bot content.
+to send-content-to-friendlist
+  if any? friend-list [
+    let msg create-message "content"
+    set msg add-content (list 
+      content-emotion-received
+      content-accuracy-received
+      content-ideological-position-received
+    ) msg
+    set msg add-multiple-receivers ([who] of friend-list) msg
+    send msg
+  ]
+end
+
+; Evaluates the received content for signs of manipulation.
+; Checks two red flags. High emotion and low factual accuracy.
+; The number of noticed red flags is scaled by the agent's critical-thinking level.
+; If enough red flags are noticed, suspicion is set high (0.7-0.9).
+; Otherwise suspicion stays low (0-0.1), meaning the agent found nothing suspicious.
+to investigate-content
+  let suspicion-points 0
+  if content-emotion-received > 0.6 [
+    set suspicion-points suspicion-points + 1
+  ]
+  if content-accuracy-received < 0.4 [
+    set suspicion-points suspicion-points + 1
+  ]
+  let noticed-points suspicion-points * critical-thinking
+  ifelse noticed-points > 0.7 [
+    set suspicion-level (0.7 + random-float 0.2)
+  ] [
+    set suspicion-level (random-float 0.1)
+  ]
+end
+
+; Applies the suspicion filter to incoming-influence and moves the citizen on the political plane.
+; xcor movement represents ideological shift, ycor movement represents conviction growth.
+; After moving, sends an influence report back to the original sender so the bot can
+; evaluate how effective its content strategy was.
+to move
+  if (citizen-state = "ONLINE" or citizen-state = "AMPLIFY") and incoming-influence != 0 [
+    let filtered-influence incoming-influence * (1 - suspicion-level)
+    influence-report filtered-influence
+    set xcor max (list -32 (min (list 32 (xcor + filtered-influence))))
+    set ycor max (list 0 (min (list 32 (ycor + (abs filtered-influence * 0.5)))))
+    set ideology xcor
+    set conviction ycor
+    set incoming-influence 0
+  ]
+end
+
+; Calculates an influence score between 0 and 10 based on how much the citizen moved.
+; Sends this score back to the original sender along with the content metadata
+; so the bot knows what values produced this level of influence.
+to influence-report [filtered-influence]
+  if recent-sender = 0 [ stop ]
+  let raw-score (abs filtered-influence / 1.28) * 10
+  let influence-score max (list 0 (min (list 10 raw-score)))
+  let msg create-message "content-result"
+  set msg add-content (list influence-score content-accuracy-received content-emotion-received) msg
+  set msg add-receiver recent-sender msg
+  send msg
+end
+      

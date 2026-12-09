@@ -1,0 +1,49 @@
+;globals,nls;***********************************************************************************************************************************************
+; Make sure to share each change of global variables with everyone in the group.
+; Keep this file accessible in the projects Google Drive folder
+;***********************************************************************************************************************************************************
+; VERSION NR: 0
+;*****************************************************
+;*****************************************************
+; GLOBAL VARIABLES
+globals [
+  ; ------------- Sliders
+  ; Number_AgentA
+  ; Number_AgentB
+  ; ------------- Variables
+  
+  ; Voting lists
+  targetListRight
+  targetListLeft
+  
+  ; The elected targets
+  votedTargetRight
+  votedTargetLeft
+  
+  ; Shared hill-climbing state for targeted posts
+  bestTargetedPostContentRight
+  bestTargetedPostContentLeft
+  bestTargetedPostRatingRight
+  bestTargetedPostRatingLeft
+  
+  
+  ;----- Time variables, using the time extension, see https://ccl.northwestern.edu/netlogo/docs/time.html
+  current-time             ;THE CURRENT TIME IN THE SIMULATION
+  start-time               ;START TIME OF THE SIMULATION
+  time-passed              ;TEXT STRING SHOWING HOW MUCH TIME HAS BEEN SIMULATED
+  weeklyFlag
+  dailyFlag
+  endOfDay
+  ;
+  ;------ Observer variables
+  NrDeceased
+  
+  ;------ termination variable
+  TERMINATE
+  
+  election?
+  ticks-gone
+  scandalLvl_Right
+  scandalLvl_Left
+]
+;******************* end global variables *****************************************************************************************************************

@@ -1,0 +1,5 @@
+# Log files written by the test cases
+*-testcase_*.txt
+# Recordings
+*.mp4
+*.mkv

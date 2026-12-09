@@ -1,0 +1,358 @@
+; ********************************************************************************************************************************************************
+;***          agentB.NLS  (contains all the code for the agentB)                                                                                    ****
+;*********************************************************************************************************************************************************
+; DESCRIPTION OF THE AGENT
+; - Lives in one of the houses upon creation.
+; - Moves around freely without a specific purpose
+; - It checks if it might be followed by other agents by looking behind its back.
+; - If it believes that it is being followed, it stops and waits to see if the same agent remains close by.
+; - If that is the case it identifies the other agent as stalker and tries to escape by running to the sanctuary place.
+; - Once within sanctuary, it moves around there without leaving sanctuary.
+;
+;*********************************************************************************************************************************************************
+;*********************************************************************************************************************************************************
+; LOGBOOK OF UPDATES IN THIS FILE
+; --Date--- |-----Description--------------------------------------------------------------------------------|---Person(s)-------------------------------
+; 20250423    Initial template of a dummy-breed to be adapted by the project group                               Gion
+; 20260421    Created Idle, Campaign and election states(reactive behaviors) + calculate_happy                   Romeo
+; 20260421    Created "Defauly_Variables"                                                                        Romeo
+; 20260426    Created Reactive elements and started on the proactive elements                                    Joshua
+; 20260430    Recreated Reactive due to change of plans                                                          Romeo 
+; 20260501    Reactive and Proactive behaviors scrapped. Started remake for Proactive                            Joshua
+; 20260503    Created proactive elements                                                                         Joshua
+; 20260507    Fixed reactive flags(update envoirnment and reactive subsumption architeqture                      Romeo
+; 20260508    Fixed proactive flags(update envirenment and and proactive subsumption architeqture                Romeo
+; 20260512    Finished post_politician_ToBot and started on recieving messages from citizens or bots             Romeo
+; 20260519    changed flag check architechture and fixed flag issues(update_enviornment), Recieve politician 
+;             skeleton and sending campaign. Also changed in campaign so it send messages from there.            Romeo
+; 20260520    Lagd värden för olika "Scandals". Meddelas sedan till bot för att öka targetEmotion                Joshua
+;             beroende på vår agents värden (1.00 - 5.00)                                
+; 20260522    Tar emot värden från bot                                                                           Joshua
+; 20260522    Smear option fungerar, smear history används, skickar int värden till bottar, får tillbakka
+;             värden från bottar vid throwDirt.                                                                  Joshua
+; 20260527    Changed the percept and sensor of scandal_management. The percept is a value from 0-3, when it     Romeo
+;             reaches 3 it excecutes scandal_management and resets the counter. The counter is increased by 1
+;             every time the opposition commits a throw_dirt
+; 20260528    Fixed the last "bug". The procent_lvl was always super low. Also had to change the emo_lvl and     Romeo
+;             acc_lvl calculations to fit the 0-5 criteria.                                                      
+;********************end logbook ************************************************************************************************************************
+;*********************************************************************************************************************************************************
+; LOCAL VARIABLES
+politicians-own [
+  state
+  
+  ; Votes
+  amountAgree
+  procent_votes
+  past_procent_votes
+  
+  label_ 
+  lastWinLost
+
+  ; Campaigns
+  minCampaign_Time
+  standardCampaign_time 
+  next_campaign
+  past_campaign
+  
+  campaign_result
+  campaign_time
+
+  ; Scandals
+  smear-options ; List of smearing alternatives
+  smear-history ; Learning data for best smearing method
+  megaScandal?
+  scandal_lvl
+  
+  lastWinLose
+  
+  ; reactive flags
+  megaScandalFlag?
+  scandalManagementFlag?
+  campaignFlag?
+  
+  ; proactive flags
+  winningFlag?
+  losingFlag?
+  throwDirtFlag?
+  
+]
+;******************* end local variables *****************************************************************************************************************
+;**********************************************************************************************************************************************************
+; SETUP FUNCTIONS
+to setup-politicians
+  
+  ask politicians [ die ]
+
+  create-politicians 1 [
+    set label_ "Left"
+    set color blue 
+    ; Fix: Define target locally to avoid "Nobody" and "Undefined" errors
+    let target-patch one-of patches with [region = "Left"]
+    if target-patch = nobody [ set target-patch one-of patches with [pxcor < 10] ]
+    move-to target-patch
+    set scandalLvl_Left 0 ; global variable
+    
+    Default_variables
+  ]
+
+  create-politicians 1 [
+    set label_ "Right"
+    set color red 
+    ; Fix: Define target locally to avoid "Nobody" and "Undefined" errors
+    let target-patch one-of patches with [region = "Right"]
+    if target-patch = nobody [ set target-patch one-of patches with [pxcor > 50] ]
+    move-to target-patch
+    set scandalLvl_Right 0 ; global variable
+    
+    Default_Variables
+  ]
+  
+  print "Politicians created"
+end ;setup-agentBs
+
+;---- specific setup functions, ; add your own code!
+to Default_Variables ; Are placed in "Create_AgentBs", Used for non specific variables which are shared
+    set shape "person" 
+    set size 1.5
+    
+    set amountAgree 0
+    set procent_votes 0
+    set past_procent_votes 0
+    set megaScandal? false
+  
+    set standardCampaign_time 50
+    set minCampaign_time 20
+    set next_campaign 0
+    set past_campaign 0
+  
+    set campaign_result 1
+    set campaign_time 0
+  
+    set smear-options ["Bad Person" "Bad Actions" "Made up Lie"]
+    set smear-history [0 0 0]
+    set state "winning" ; Starting state (stationary)
+  
+    set lastWinLose "none" ; initial state for this. Otherwise keeps "winning"/"losing"
+  
+    ; reactive flags
+    set megaScandalFlag? false
+    set scandalManagementFlag? false
+    set campaignFlag? false
+  
+    ; proactive flags
+    set winningFlag? false
+    set losingFlag? false
+    set throwDirtFlag? false
+  
+    set incoming-queue [] ;initialize queue
+    
+end
+
+;***************************end setup functions ******************************************************************************************************************
+;*****************************************************************************************************************************************************************
+; UPDATE BELIEFS
+
+to updateEnvironmentInfo_politicians
+  ; Save history before updating current votes 
+  set past_procent_votes procent_votes
+
+  ; Update votes
+  calculate_happy
+  recieve_politician
+  set campaignFlag? false
+  set scandalManagementFlag? false
+  set megaScandalFlag? false
+  set ThrowDirtFlag? false
+  set losingFlag? false
+  set winningFlag? false 
+  
+  
+  ifelse label_ = "Right"[set scandal_lvl scandalLvl_Right][set scandal_lvl scandalLvl_Left]
+  ; Check reactive flags? 
+  if campaign_time = 0[ ; makes sure it cant affect the current campaign that is in currently active
+    if megaScandal? or scandal_lvl > 10[set megaScandalFlag? true]
+    if scandal_lvl > 2[set scandalManagementFlag? true]
+    let now ticks
+    if (now - past_campaign) > next_campaign[set campaignFlag? true]
+  ]
+  ; Check proactive flags
+  if random 100 < 20 [set ThrowDirtFlag? true] ; byt tal 100 < "x" till något mer realistiskt
+  if procent_votes < 0.5[if lastWinLose != "losing"[set lastWinLose "losing" set losingFlag? true]]
+  if procent_votes > 0.5[if lastWinLose != "winning"[set lastWinLose "winning" set winningFlag? true]]
+  
+  set campaign_time (campaign_time - 1)
+  if campaign_time < 0 [set campaign_time 0]
+end ;updateEnvironmentInfo_agentBs
+;***************************end update beliefs ******************************************************************************************************************
+;****************************************************************************************************************************************************************
+; REACTIVE SUBSUMPTION HIERARCHY
+to-report reactive_politicians
+  ifelse megaScandalFlag? [Mega_Scandal report true][
+    ifelse scandalManagementFlag? [Scandal_Management report true][
+      if campaignFlag? [
+        campaign
+        report true
+      ]
+    ]
+  ]
+  report false
+end ;reactive_politicians
+
+; REACTIVE SUBSUMPTION HIERARCHY
+to proactive_politicians
+  
+  set state "no-proactive"
+  ifelse throwDirtFlag? [set state "Throw_Dirt"][ 
+    ifelse losingFlag? [set state "losing"][
+      if winningFlag?[set state "winning"]
+    ]
+  ]
+  
+  run state
+end ;end proactive_politicians
+
+to no-proactive ; used to make sure that no unneeded proactive behaviors is done
+  ;nothing
+end
+
+;---- specific reactive intention functions
+
+to losing
+  ; Checks marginal and calculates a threshold
+  if (past_procent_votes > procent_votes) [
+    ;Campaign_Management
+    set next_campaign minCampaign_time + round (standardCampaign_time * (((1 - abs procent_votes)) * campaign_result)) 
+    print word "-----Campaign Management----- " label_
+  ]
+end
+
+to winning
+  ; Checks marginal and calculates a threshold
+  if (past_procent_votes < procent_votes) [
+    set next_campaign round (standardCampaign_time * ((1 + procent_votes) * campaign_result)) 
+    print word "-----Campaign Management----- " label_
+  ]
+end
+
+to Mega_Scandal
+  ; Forced campaign regardless of previous activity
+  campaign
+  print (word "Mega Scandal: : " label_)
+  set megaScandal? false
+  ifelse label_ = "Right"[set scandalLvl_Right 0][set scandalLvl_Left 0]
+end
+
+; --- PROACTIVE PROCEDURES ---
+
+to Scandal_Management
+  ; Randomly chooses between counter campaigning or blaming Fake News
+  print (word label_ ": Have a Scandal...")
+  ifelse random 2 = 0 [
+    ;print "...Counter-Campaign!"
+    campaign
+  ] [
+    print "...Blame Fake News!-------------------------"
+    post_politician "ScandalManagement" (list "FakeNews" label_ 4.5 (round (Number_Citizens / 3)))
+  ]
+  ifelse label_ = "Right"[set scandalLvl_Right (scandalLvl_Right - ((random 2) + 1))][set scandalLvl_Left (scandalLvl_Left - ((random 2) + 1))]
+end
+
+to Throw_Dirt
+  ; Choosing best alternative using history for Shade
+  let best-index position (max smear-history) smear-history
+  let chosen-method item best-index smear-options
+  
+  print (word label_ ": Throws shade on opponent using: " chosen-method)
+  
+  
+  post_politician "ThrowDirt" (list best-index label_ 1.0 (round (Number_Citizens / 3))) ; Send message
+  ifelse label_ = "Right"[set scandalLvl_Left (scandalLvl_Left + 1)][set scandalLvl_Right (scandalLvl_Right + 1)]
+  
+  ; Update history to ensure the best one is used next time
+  set smear-history replace-item best-index smear-history (item best-index smear-history + 3)
+end
+
+to campaign
+  let emo_lvl precision (5 * procent_votes) 2 ; 0-5
+  let acc_lvl precision (5 - (5 * procent_votes)) 2 ; 0-5
+  let time (random minCampaign_time)
+  set campaign_time time ; sets wait time for other reactive behaviors
+  set past_campaign ticks 
+  post_politician "Campaign" (list emo_lvl acc_lvl label_ time)
+  print (word "campaign was launched by: " label_)
+  print (word "EMOTIONAL LVL " emo_lvl " ACCUTACY LVL " acc_lvl " ------------------------------------------------------------------------------------------------")
+end
+
+to report-voter-counts 
+  ; Election results
+  print (word label_ ": " amountAgree " votes (" (precision ((procent_votes) * 100) 1) "%)")
+end
+
+;***************************end reactive subsumption hierarchy ***************************************************************************************************
+;************************************************************************************************************************************************************
+
+to calculate_happy
+  let num_local 0 ; The AMOUNT citizens which agrees with the politician
+  set procent_votes 0 ; The PROCENT of citizens who agree with the politician
+  ask Turtles with [ region = "empty" ][
+    ifelse ([label_] of myself = "Right")[
+      if xcor > 0[
+      set num_local (num_local + 1)
+     ]
+    ][
+     if xcor < 0[
+      set num_local (num_local + 1) 
+     ]
+    ]
+   ]
+  
+   ; Prevent division by zero
+   ifelse Number_Bots > 0 
+     [ set past_procent_votes procent_votes set procent_votes precision ((num_local / Number_Citizens)) 2]
+     [ set procent_votes 0 ]
+  
+   set amountAgree num_local
+end
+
+;*****************************************************************************************************************************************************
+; Communication Functions
+
+to post_politician [reason content]
+  let msg_politician create-message reason
+  set msg_politician add-content content msg_politician
+  
+  let myBots 0
+  ifelse label_ = "Right"[
+    set myBots bots with [belief-content read-first-belief-of-type "ideology" = "Right"]
+  ][
+    set myBots bots with [belief-content read-first-belief-of-type "ideology" = "Left"]
+  ]
+  set msg_politician add-multiple-receivers [who] of myBots msg_politician
+  send msg_politician
+  
+  ;print("-----------------POLITICIAN HAS SENT TO BOT-----------------")
+end
+
+to recieve_politician
+  while[not empty? incoming-queue][
+    let msg get-message
+    let performative get-performative msg
+    let content get-content msg
+    
+    if item 1 content = label_[
+      if performative = "Campaign Result"[; Preformative :Campaign Result --- Content: (list result ideology)
+        set campaign_result (item 0 content) ; använd för att förbättra nästa campaign
+      ]
+      if performative = "Throw Dirt Result" [
+        if (length content >= 2)[
+          let impact (item 0 content)
+          let idx (item 1 content)
+          set smear-history replace-item idx smear-history (item idx smear-history + impact)
+        ]
+      ]
+    ]
+    
+    print word "politician recieved " content
+  ]
+end
