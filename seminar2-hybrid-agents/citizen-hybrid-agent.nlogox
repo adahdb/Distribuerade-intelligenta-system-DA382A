@@ -143,7 +143,9 @@ end
 to OFFLINE
   set color grey
   set boredom boredom + (0.01 * (1 - busyness))
-  set conviction max (list 0 (conviction - 0.05))
+  ; conviction is the y position, so the decay moves the citizen down
+  set ycor max (list 0 (ycor - 0.05))
+  set conviction ycor
   if boredom >= 1.0 [
     set is-first-time-in-state true
     set citizen-state "ONLINE"
@@ -169,7 +171,7 @@ to ONLINE
   calculate-ideological-pull
   apply-ideological-distance-filter
   do-i-source-check
-  do-i-amplify-this
+  if citizen-state != "SOURCE_CHECK" [ do-i-amplify-this ]
 end
 
 ; AMPLIFY

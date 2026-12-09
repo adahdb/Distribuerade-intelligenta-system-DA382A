@@ -68,7 +68,7 @@ to setup-citizens
     set number-of-friends 2 + random 4
     set friend-list no-turtles
     set incoming-queue []
-    set recent-sender 0
+    set recent-sender -1
     set content-emotion-received 0
     set content-accuracy-received 0
     set content-ideological-position-received 0
@@ -118,7 +118,9 @@ end
 to OFFLINE
   set color grey
   set boredom boredom + (0.01 * (1 - busyness))
-  set conviction max (list 0 (conviction - 0.05))
+  ; conviction is the y position, so the decay moves the citizen down
+  set ycor max (list 0 (ycor - 0.05))
+  set conviction ycor
   if boredom >= 1.0 [
     set is-first-time-in-state true
     set citizen-state "ONLINE"
@@ -147,7 +149,7 @@ to ONLINE
   calculate-ideological-pull
   apply-ideological-distance-filter
   do-i-source-check
-  do-i-amplify-this
+  if citizen-state != "SOURCE_CHECK" [ do-i-amplify-this ]
 end
 
 ; AMPLIFY
@@ -296,7 +298,7 @@ end
 ; Sends this score back to the original sender along with the content metadata
 ; so the bot knows what values produced this level of influence.
 to influence-report [filtered-influence]
-  if recent-sender = 0 [ stop ]
+  if recent-sender = -1 [ stop ]
   let raw-score (abs filtered-influence / 1.28) * 10
   let influence-score max (list 0 (min (list 10 raw-score)))
   let msg create-message "content-result"
